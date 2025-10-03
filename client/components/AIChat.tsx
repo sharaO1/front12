@@ -10,6 +10,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
   Bot,
   Send,
   User as UserIcon,
@@ -27,24 +35,143 @@ import { useChatStore, ChatMessage } from "@/stores/chatStore";
 function formatMessage(t: string): string {
   if (!t) return "";
   let s = t.replace(/\r\n/g, "\n");
-
-  // Normalize excessive breaks
   s = s.replace(/\n{3,}/g, "\n\n");
-
-  // Remove single newlines inserted between non-space characters (token-per-line)
   s = s.replace(/([^\s])\n([^\s])/g, "$1$2");
-
   const PARA = "<<PARA>>";
-  // Preserve real paragraphs, then turn any remaining single newlines into spaces
   s = s.replace(/\n{2,}/g, PARA);
   s = s.replace(/\n/g, " ");
-
-  // Cleanup extra spaces
   s = s.replace(/[\t ]{2,}/g, " ").trim();
-
-  // Restore paragraph breaks
   s = s.replace(new RegExp(PARA, "g"), "\n\n");
   return s;
+}
+
+// Try to extract a JSON object/array from text (plain or fenced code block)
+function extractJsonFromText(text: string): any | null {
+  if (!text) return null;
+  const codeBlockMatch =
+    text.match(/```json\s*([\s\S]*?)\s*```/i) ||
+    text.match(/```\s*([\s\S]*?)\s*```/i);
+  const candidates: string[] = [];
+  if (codeBlockMatch?.[1]) candidates.push(codeBlockMatch[1]);
+  candidates.push(text);
+  for (const c of candidates) {
+    try {
+      const trimmed = c.trim();
+      if (!trimmed) continue;
+      const parsed = JSON.parse(trimmed);
+      return parsed;
+    } catch {}
+  }
+  return null;
+}
+
+// Parse markdown table into columns and rows
+function parseMarkdownTable(
+  text: string,
+): { columns: string[]; rows: any[] } | null {
+  const lines = text
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const tableStart = lines.findIndex((l) => /\|/.test(l));
+  if (tableStart < 0 || tableStart + 2 >= lines.length) return null;
+  const header = lines[tableStart];
+  const divider = lines[tableStart + 1];
+  if (!/\|/.test(divider) || !/-{3,}/.test(divider)) return null;
+  const cols = header
+    .split("|")
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const rows: any[] = [];
+  for (let i = tableStart + 2; i < lines.length; i++) {
+    if (!/\|/.test(lines[i])) break;
+    const cells = lines[i]
+      .split("|")
+      .map((c) => c.trim())
+      .filter(Boolean);
+    const row: any = {};
+    cols.forEach((col, idx) => {
+      row[col] = cells[idx] ?? "";
+    });
+    rows.push(row);
+  }
+  if (cols.length && rows.length) return { columns: cols, rows };
+  return null;
+}
+
+function getStructuredTable(
+  text: string,
+): { columns: string[]; rows: any[] } | null {
+  // 1) JSON with {type:'table', columns, rows} or {columns, rows} or array of objects
+  const data = extractJsonFromText(text);
+  if (data) {
+    if (Array.isArray(data)) {
+      const cols = Array.from(
+        data.reduce<Set<string>>((s, r) => {
+          Object.keys(r || {}).forEach((k) => s.add(k));
+          return s;
+        }, new Set<string>()),
+      );
+      return { columns: cols, rows: data };
+    }
+    if (data && typeof data === "object") {
+      if (
+        Array.isArray((data as any).rows) &&
+        ((data as any).columns || (data as any).headers)
+      ) {
+        const columns = (data as any).columns || (data as any).headers;
+        return { columns, rows: (data as any).rows };
+      }
+      if ((data as any).type === "table" && Array.isArray((data as any).data)) {
+        const rows = (data as any).data;
+        const cols = Array.from(
+          rows.reduce<Set<string>>((s: Set<string>, r: any) => {
+            Object.keys(r || {}).forEach((k) => s.add(k));
+            return s;
+          }, new Set<string>()),
+        );
+        return { columns: cols, rows };
+      }
+    }
+  }
+  // 2) Markdown table fallback
+  const md = parseMarkdownTable(text);
+  if (md) return md;
+  return null;
+}
+
+function renderMessageContent(text: string) {
+  const table = getStructuredTable(text);
+  if (table) {
+    const { columns, rows } = table;
+    return (
+      <div className="overflow-x-auto max-w-full">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {columns.map((col) => (
+                <TableHead key={col} className="whitespace-nowrap">
+                  {col}
+                </TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((row, idx) => (
+              <TableRow key={idx}>
+                {columns.map((col) => (
+                  <TableCell key={col} className="whitespace-nowrap">
+                    {String(row?.[col] ?? "")}
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+    );
+  }
+  return <>{formatMessage(text)}</>;
 }
 
 function getInitials(name?: string | null, email?: string | null) {
@@ -135,6 +262,7 @@ export default function AIChat({
     [],
   );
   const messages = useChatStore((s) => s.messages);
+  const hydrated = useChatStore((s) => (s as any).hydrated);
   const setStoreMessages = useChatStore((s) => s.setMessages);
   const replaceMessages = useChatStore((s) => s.replaceMessages);
   const [input, setInput] = useState("");
@@ -155,21 +283,14 @@ export default function AIChat({
     scrollToBottom(true);
   }, [messages, isTyping, scrollToBottom, isFullScreen]);
 
-  // Initialize store with welcome message if empty
+  // Initialize store with welcome message only after hydration if empty
   useEffect(() => {
+    if (!hydrated) return;
     if (!messages || messages.length === 0) {
       replaceMessages(initialMessages);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Reset backend conversation only when starting fresh (no prior messages)
-  useEffect(() => {
-    if (!messages || messages.length <= 1) {
-      tryResetBackend(accessToken);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [hydrated]);
 
   useEffect(() => {
     if (isOpen) setTimeout(() => inputRef.current?.focus(), 50);
@@ -343,7 +464,8 @@ export default function AIChat({
     }
   };
 
-  const showFloatingButton = variant === "floating" && !isOpen && showTrigger;
+  const showFloatingButton =
+    (variant === "floating" || page) && !isOpen && showTrigger;
   const containerFixed = isFullScreen || (variant === "floating" && isOpen);
 
   // Exit fullscreen on Escape
@@ -356,9 +478,10 @@ export default function AIChat({
     return () => window.removeEventListener("keydown", onKey);
   }, [isFullScreen]);
 
-  // Lock page scroll when chat is open/fullscreen to avoid background moving
+  // Lock page scroll only for fullscreen or dedicated chat page, not for floating dock
   useEffect(() => {
-    if (isOpen || isFullScreen) {
+    const shouldLock = isFullScreen || (page && isOpen);
+    if (shouldLock) {
       const body = document.body;
       const html = document.documentElement;
       const prevBody = body.style.overflow;
@@ -370,7 +493,7 @@ export default function AIChat({
         html.style.overflow = prevHtml;
       };
     }
-  }, [isOpen, isFullScreen]);
+  }, [isOpen, isFullScreen, page]);
 
   return (
     <>
@@ -418,6 +541,7 @@ export default function AIChat({
               </CardTitle>
               <div className="absolute right-2 top-2 flex gap-1">
                 <Button
+                  type="button"
                   variant="ghost"
                   size="sm"
                   onClick={() => {
@@ -437,6 +561,7 @@ export default function AIChat({
                   )}
                 </Button>
                 <Button
+                  type="button"
                   variant="ghost"
                   size="sm"
                   onClick={clearChat}
@@ -447,15 +572,14 @@ export default function AIChat({
                 </Button>
                 {(variant === "floating" || page) && (
                   <Button
+                    type="button"
                     variant="ghost"
                     size="sm"
-                    onClick={() => {
-                      if (page) {
-                        if (window.history.length > 1) navigate(-1);
-                        else navigate("/dashboard");
-                      } else {
-                        setIsOpen(false);
-                      }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      // Hide chat only
+                      setIsFullScreen(false);
+                      setIsOpen(false);
                     }}
                     className="h-8 w-8 rounded-full"
                     aria-label="Close chat"
@@ -499,7 +623,9 @@ export default function AIChat({
                             : "bg-white dark:bg-gray-800 border rounded-bl-md",
                         )}
                       >
-                        {formatMessage(m.text)}
+                        {m.role === "ai"
+                          ? renderMessageContent(m.text)
+                          : formatMessage(m.text)}
                       </div>
                       {m.role === "user" && (
                         <Avatar className="mt-1 h-8 w-8">
